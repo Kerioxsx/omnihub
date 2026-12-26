@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Send to Thor</title>
+<style>
+:root{--bg:#0b0b12;--card:#151522;--line:#27273a;--text:#ececf4;--dim:#9a9ab0;--accent:#8b5cf6;--cyan:#22d3ee}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,sans-serif}
+main{max-width:1080px;margin:0 auto;padding:20px;display:grid;gap:16px;grid-template-columns:1fr 1fr}
+h1{grid-column:1/-1;margin:6px 0;font-size:22px}
+h2{margin:0 0 10px;font-size:15px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
+section{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;min-width:0}
+button,input,textarea,select{font:inherit;color:var(--text);background:#1d1d2e;border:1px solid var(--line);border-radius:10px;padding:9px 12px}
+button{cursor:pointer;background:var(--accent);border-color:var(--accent);font-weight:600}
+button.plain{background:#1d1d2e;border-color:var(--line);font-weight:400}
+#drop{border:2px dashed var(--line);border-radius:14px;padding:28px;text-align:center;cursor:pointer}
+#drop.over{border-color:var(--cyan);background:#10202a}
+.bar{height:6px;background:#22223a;border-radius:4px;overflow:hidden;margin-top:4px}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--cyan))}
+#uploads{overflow-wrap:anywhere}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.item{display:flex;justify-content:space-between;gap:12px;padding:8px 4px;border-bottom:1px solid var(--line);cursor:pointer;word-break:break-word}
+.item small,.dim{color:var(--dim)}
+#chat,#files{height:320px;overflow:auto}
+.msg{max-width:85%;margin:6px 0;padding:8px 12px;border-radius:12px;background:#1d1d2e;white-space:pre-wrap;word-break:break-word;cursor:pointer}
+.msg.me{margin-left:auto;background:#3b2a74}
+#pair{grid-column:1/-1;max-width:360px;margin:40px auto;text-align:center}
+#pair input{font-size:28px;letter-spacing:.3em;width:100%;text-align:center;margin:10px 0}
+[hidden]{display:none!important}
+@media(max-width:760px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<h1>Send to Thor</h1>
+<section id="pair">
+  <p>Type the 6-digit code shown on the Thor.</p>
+  <input id="code" inputmode="numeric" maxlength="6" autocomplete="off" aria-label="Pairing code">
+  <button id="go">Connect</button>
+  <p id="pairError" class="dim"></p>
+</section>
+<section class="app" hidden>
+  <h2>Files to the Thor</h2>
+  <div id="drop">Drop files here, or click to choose.<br><span class="dim">Several go at once. A stopped file resumes when you add it again.</span></div>
+  <input id="pick" type="file" multiple hidden>
+  <div class="row" style="margin-top:10px">
+    <label class="row"><input type="checkbox" id="sort" checked> Put games in ROMs/system folders</label>
+    <select id="parallel" aria-label="Files at once"><option>2</option><option selected>4</option><option>6</option><option>8</option></select> at once
+  </div>
+  <p class="dim" id="dest"></p>
+  <div id="uploads"></div>
+</section>
+<section class="app" hidden>
+  <h2>Messages</h2>
+  <div id="chat"></div>
+  <div class="row">
+    <textarea id="text" rows="2" style="flex:1" placeholder="Message, link or code. Enter sends." aria-label="Message"></textarea>
+    <button id="send">Send</button>
+  </div>
+  <p class="dim">Click a message to copy it.</p>
+</section>
+<section class="app" hidden style="grid-column:1/-1">
+  <h2>Files on the Thor</h2>
+  <div class="row"><button class="plain" id="up">Up</button><span id="where" class="dim"></span></div>
+  <div id="files"></div>
+  <button class="plain" id="here">Send new files into this folder</button>
+</section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem('thor-token') || '';
+let last = 0, dir = '', dest = '', roots = [], active = 0;
+const queue = [];
+const size = (n) => { const u = ['B','KB','MB','GB','TB']; let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + ' ' + u[i]; };
+const api = (path, o = {}) => fetch(path, { ...o, headers: { 'X-Token': token, ...(o.headers || {}) } });
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+function show(paired) {
+  $('pair').hidden = paired;
+  document.querySelectorAll('.app').forEach((s) => { s.hidden = !paired; });
+}
+async function pair() {
+  const r = await fetch('/api/pair', { method: 'POST', body: $('code').value });
+  const j = await r.json();
+  if (!r.ok) { $('pairError').textContent = j.error; return; }
+  token = j.token; localStorage.setItem('thor-token', token); last = 0; $('chat').textContent = ''; show(true); await poll(); browse('');
+}
+async function poll() {
+  try {
+    const r = await api('/api/state?after=' + last);
+    if (r.status === 401) { show(false); return; }
+    const j = await r.json();
+    roots = j.roots;
+    $('dest').textContent = 'Going to: ' + (dest || j.inbox);
+    for (const m of j.messages) {
+      if (m.id <= last) continue;
+      last = m.id;
+      const b = el('div', 'msg' + (m.thor ? '' : ' me'), m.text);
+      b.onclick = () => navigator.clipboard?.writeText(m.text);
+      $('chat').append(b); $('chat').scrollTop = 1e9;
+    }
+  } catch { /* the Thor is out of reach; try again */ }
+}
+async function say() {
+  const text = $('text').value.trim();
+  if (!text) return;
+  await api('/api/message', { method: 'POST', body: text });
+  $('text').value = ''; poll();
+}
+function add(files) {
+  for (const f of files) {
+    const row = el('div'), label = el('div', '', f.name + ' · ' + size(f.size)), bar = el('div', 'bar'), fill = el('i');
+    bar.append(fill); row.append(label, bar); $('uploads').prepend(row);
+    queue.push({ f, label, fill, dir: dest, sort: $('sort').checked && !dest ? 1 : 0 });
+  }
+  pump();
+}
+function pump() {
+  while (active < Number($('parallel').value) && queue.length) {
+    active++;
+    upload(queue.shift()).finally(() => { active--; pump(); if (!active && !queue.length) browse(dir); });
+  }
+}
+async function upload(job) {
+  const { f, label, fill } = job;
+  const q = new URLSearchParams({ name: f.name, dir: job.dir, sort: job.sort, key: f.size + '-' + f.lastModified });
+  const have = (await (await api('/api/upload?' + q)).json()).have || 0;
+  const offset = have > 0 && have < f.size ? have : 0;
+  q.set('offset', offset);
+  await new Promise((done) => {
+    const x = new XMLHttpRequest(), start = Date.now();
+    x.open('PUT', '/api/upload?' + q);
+    x.setRequestHeader('X-Token', token);
+    x.upload.onprogress = (e) => {
+      fill.style.width = ((offset + e.loaded) / f.size * 100) + '%';
+      label.textContent = f.name + ' · ' + size(offset + e.loaded) + ' of ' + size(f.size) + ' · ' + size(Math.round(e.loaded / Math.max(0.2, (Date.now() - start) / 1000))) + '/s';
+    };
+    x.onload = () => {
+      let j = {};
+      try { j = JSON.parse(x.responseText); } catch { /* not JSON */ }
+      if (x.status === 200) { fill.style.width = '100%'; label.textContent = f.name + ' · saved to ' + j.saved; }
+      else label.textContent = f.name + ' · ' + (j.error || 'failed');
+      done();
+    };
+    x.onerror = () => { label.textContent = f.name + ' · connection lost. Add it again to resume.'; done(); };
+    x.send(f.slice(offset));
+  });
+}
+async function browse(path) {
+  const r = await api('/api/list?path=' + encodeURIComponent(path));
+  if (!r.ok) return;
+  const j = await r.json();
+  dir = j.path; $('where').textContent = dir; $('files').textContent = '';
+  if (!path && roots.length > 1) for (const root of roots.slice(1)) row({ name: root, dir: true, size: 0 }, root);
+  for (const it of j.items) row(it, dir + '/' + it.name);
+}
+function row(it, full) {
+  const d = el('div', 'item');
+  d.append(el('span', '', (it.dir ? '📁 ' : '') + it.name), el('small', '', it.dir ? '' : size(it.size)));
+  d.onclick = () => {
+    if (it.dir) { browse(full); return; }
+    const a = el('a'); a.href = '/api/download?token=' + token + '&path=' + encodeURIComponent(full); a.download = it.name; a.click();
+  };
+  $('files').append(d);
+}
+$('go').onclick = pair;
+$('code').onkeydown = (e) => { if (e.key === 'Enter') pair(); };
+$('send').onclick = say;
+$('text').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); say(); } };
+$('drop').onclick = () => $('pick').click();
+$('pick').onchange = (e) => { add(e.target.files); e.target.value = ''; };
+for (const ev of ['dragover', 'dragenter']) $('drop').addEventListener(ev, (e) => { e.preventDefault(); $('drop').classList.add('over'); });
+$('drop').addEventListener('dragleave', () => $('drop').classList.remove('over'));
+$('drop').addEventListener('drop', (e) => { e.preventDefault(); $('drop').classList.remove('over'); add(e.dataTransfer.files); });
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', (e) => e.preventDefault());
+$('up').onclick = () => { if (!roots.includes(dir)) browse(dir.slice(0, dir.lastIndexOf('/'))); else browse(''); };
+$('here').onclick = () => { dest = dir; poll(); };
+setInterval(() => { if (token) poll(); }, 1500);
+if (token) { show(true); poll().then(() => browse('')); }
+</script>
+</body>
+</html>
